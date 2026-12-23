@@ -204,6 +204,9 @@ void PlinkClass::getOneMarker(uint64_t & t_gIndex_prev,
 	  	fseek(m_fin, posSeek, SEEK_CUR);
 	  }
    }
+  }else{
+    // first marker of the file: the file position may be anywhere if it is not the first one read
+    fseek(m_fin, 3, SEEK_SET);
   }
   /*
   uint64_t posSeek = 3 + m_numBytesofEachMarker0 * t_gIndex;
