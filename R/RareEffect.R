@@ -27,6 +27,99 @@ read_groupfile <- function(groupfile_name, gene_name) {
     list(lof_var, mis_var, syn_var)
 }
 
+# Number of leading "##" meta lines, and the first line after them, of a .pvar/.psam file
+plink2_header <- function(path) {
+    con <- file(path, "r")
+    on.exit(close(con))
+    n_meta <- 0
+    while (length(line <- readLines(con, n = 1, warn = FALSE)) > 0 && startsWith(line, "##")) {
+        n_meta <- n_meta + 1
+    }
+    if (length(line) == 0) stop("No data found in ", path)
+    list(n_meta = n_meta, line = line, sep = if (grepl("\t", line, fixed = TRUE)) "\t" else " ")
+}
+
+# Sample IDs (IID) of a .psam file, in file order. Without a header line, plink2 treats the
+# file as a .fam (FID, IID, ...). Must pick the same column as PgenClass::readPsamFile().
+read_psam_ids <- function(psamFile) {
+    hdr <- plink2_header(psamFile)
+    fields <- strsplit(sub("\r$", "", hdr$line), "[\t ]")[[1]]
+    has_header <- startsWith(hdr$line, "#")
+    if (has_header) {
+        iid_col <- match("IID", sub("^#", "", fields))
+        if (is.na(iid_col)) stop("No IID column in ", psamFile)
+    } else {
+        iid_col <- min(2, length(fields))
+    }
+    ids <- data.table::fread(psamFile, skip = hdr$n_meta + has_header, header = FALSE, select = iid_col,
+                             colClasses = "character", sep = hdr$sep, quote = "", na.strings = NULL)[[1]]
+    if (anyDuplicated(ids)) {
+        stop("Duplicated IID in ", psamFile, ": ", ids[anyDuplicated(ids)])
+    }
+    ids
+}
+
+# Open a PGEN fileset for RareEffect. Returns the same kind of object as setGenoInput(), with
+# markerInfo restricted to `variants` and markerInfo$ID set to the names used in `variants`.
+# Each variant is looked up by the .pvar ID first (as for a .bim), then as CHROM:POS:REF:ALT
+# (the naming used by SAIGE step 2 for PGEN input).
+set_pgen_input <- function(pgenPrefix, variants, sampleID) {
+    pgenFile <- paste0(pgenPrefix, ".pgen")
+    pvarFile <- paste0(pgenPrefix, ".pvar")
+    psamFile <- paste0(pgenPrefix, ".psam")
+    if (!file.exists(pvarFile) && file.exists(paste0(pvarFile, ".zst"))) {
+        stop("Compressed .pvar.zst is not supported. Decompress it first: plink2 --zst-decompress ",
+             pvarFile, ".zst ", pvarFile)
+    }
+    for (f in c(pgenFile, pvarFile, psamFile)) {
+        if (!file.exists(f)) stop("PGEN input file not found: ", f)
+    }
+
+    hdr <- plink2_header(pvarFile)
+    if (!startsWith(hdr$line, "#CHROM")) stop("No #CHROM header line in ", pvarFile)
+    pvar <- data.table::fread(pvarFile, skip = hdr$n_meta, header = TRUE, sep = hdr$sep, quote = "",
+                              select = c("#CHROM", "POS", "ID", "REF", "ALT"), na.strings = NULL,
+                              colClasses = list(character = c("#CHROM", "ID", "REF", "ALT")))
+    data.table::setnames(pvar, "#CHROM", "CHROM")
+
+    variants <- unique(variants)
+    row <- match(variants, pvar$ID)
+    dup <- intersect(variants, pvar$ID[duplicated(pvar$ID)])
+    if (length(dup) > 0) {
+        warning("Variant ID occurs more than once in ", pvarFile, "; the first is used: ",
+                paste(head(dup, 5), collapse = ", "))
+    }
+    todo <- which(is.na(row))
+    if (length(todo) > 0) {
+        row[todo] <- match(variants[todo], paste(pvar$CHROM, pvar$POS, pvar$REF, pvar$ALT, sep = ":"))
+    }
+    found <- !is.na(row)
+    message(sum(found), " of ", length(variants), " variants in the group file are found in ", pvarFile)
+
+    markerInfo <- pvar[row[found], ]
+    markerInfo$ID <- variants[found]
+    markerInfo$genoIndex <- row[found] - 1    # 0-based for C++
+    markerInfo$genoIndex_prev <- rep(0, sum(found))
+    multi <- grepl(",", markerInfo$ALT, fixed = TRUE)
+    if (any(multi)) {
+        stop("Multiallelic variants are not supported; split them first (e.g. bcftools norm -m-): ",
+             paste(head(markerInfo$ID[multi], 5), collapse = ", "))
+    }
+
+    setPGENobjInCPP(pgenFile, psamFile, pvarFile, sampleID)
+    list(genoType = "pgen", markerInfo = markerInfo)
+}
+
+# Stop unless exactly one genotype input (PLINK BED fileset or PGEN prefix) is given
+check_RareEffect_geno_args <- function(bedFile, bimFile, famFile, pgenPrefix) {
+    bed_given <- c(bedFile, bimFile, famFile) != ""
+    if (pgenPrefix != "") {
+        if (any(bed_given)) stop("Specify either pgenPrefix or bedFile/bimFile/famFile, not both.")
+    } else if (!all(bed_given)) {
+        stop("Specify genotypes with pgenPrefix, or with all of bedFile, bimFile and famFile.")
+    }
+}
+
 read_matrix_by_one_marker <- function(objGeno, var_list, sampleID) {
     n_samples <- length(sampleID)
     if (length(var_list) == 0) {
@@ -72,11 +165,12 @@ read_matrix_by_one_marker <- function(objGeno, var_list, sampleID) {
             t_isImputation = FALSE
         )
 
-        # Unified_getOneMarker returns missing genotypes as a large sentinel (~2^64), NOT -1.
+        # Unified_getOneMarker returns missing genotypes as a large sentinel (~2^64) for BED, NOT -1,
+        # and as NaN for PGEN.
         # Treat anything outside the valid [0,2] dosage range as missing and impute to 0 BEFORE
         # the allele-sum / flip decision; otherwise the sentinel overflows sum() and spuriously
         # triggers a flip, which then counts the major allele and corrupts MAC.
-        miss <- which(t_GVec < 0 | t_GVec > 2)
+        miss <- which(is.na(t_GVec) | t_GVec < 0 | t_GVec > 2)
         if (length(miss) > 0) t_GVec[miss] <- 0
 
         # positive entries are now the non-missing, non-zero genotypes
@@ -418,7 +512,9 @@ compute_pev <- function(GtG, sigma_sq, tau_adj) {
     diag(solve(GtG_scaled))
 }
 
-run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFile, bimFile, famFile, macThreshold, collapseLoF, collapsemis, collapsesyn, apply_AR, outputPrefix) {
+run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFile = "", bimFile = "", famFile = "", macThreshold, collapseLoF, collapsemis, collapsesyn, apply_AR, outputPrefix, pgenPrefix = "") {
+    check_RareEffect_geno_args(bedFile, bimFile, famFile, pgenPrefix)
+
     # Load SAIGE step 1 results
     load(rdaFile)
 
@@ -429,33 +525,36 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
     }
     sigma_sq <- var(modglmm$residuals)
 
-    # Set PLINK object
-    # Only column 2 of fam (IID) is needed; bim is not used at R level
-    fam <- fread(famFile, select = 2, header = FALSE)
-    sampleID <- as.character(fam[[1]])
+    # Set genotype object
+    var_by_func_anno <- read_groupfile(groupFile, geneName)
+    if (pgenPrefix != "") {
+        sampleID <- read_psam_ids(paste0(pgenPrefix, ".psam"))
+        objGeno <- set_pgen_input(pgenPrefix, unlist(var_by_func_anno), sampleID)
+    } else {
+        # Only column 2 of fam (IID) is needed; bim is not used at R level
+        fam <- fread(famFile, select = 2, header = FALSE)
+        sampleID <- as.character(fam[[1]])
+        objGeno <- SAIGE::setGenoInput(bgenFile = "",
+                bgenFileIndex = "",
+                vcfFile = "",
+                vcfFileIndex = "",
+                vcfField = "",
+                savFile = "",
+                savFileIndex = "",
+                sampleFile = "",
+                bedFile=bedFile,
+                bimFile=bimFile,
+                famFile=famFile,
+                idstoIncludeFile = "",
+                rangestoIncludeFile = "",
+                chrom = "",
+                AlleleOrder = "alt-first",
+                sampleInModel = sampleID
+            )
+    }
     n_samples <- length(sampleID)
 
-    objGeno <- SAIGE::setGenoInput(bgenFile = "",
-            bgenFileIndex = "",
-            vcfFile = "",
-            vcfFileIndex = "",
-            vcfField = "",
-            savFile = "",
-            savFileIndex = "",
-            sampleFile = "",
-            bedFile=bedFile,
-            bimFile=bimFile,
-            famFile=famFile,
-            idstoIncludeFile = "",
-            rangestoIncludeFile = "",
-            chrom = "",
-            AlleleOrder = "alt-first",
-            sampleInModel = sampleID
-        )
-
     message("Analysis started")
-
-    var_by_func_anno <- read_groupfile(groupFile, geneName)
 
     # LoF
     if (length(var_by_func_anno[[1]]) == 0) {
@@ -470,7 +569,7 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
         message("synonymous variant does not exist.")
     }
 
-    # Remove variants not in plink file
+    # Remove variants not in the genotype file
     for (i in 1:3) {
         var_by_func_anno[[i]] <- var_by_func_anno[[i]][which(var_by_func_anno[[i]] %in% objGeno$markerInfo$ID)]
     }
@@ -745,8 +844,13 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
     # "alt-first" the bim's first allele column (5) is ALT = the effect allele = Allele2, and the
     # second (6) is REF = Allele1; this matches how the genotype dosage / BETA / AF are coded.
     # *_UR collapse labels (and any ID absent from the bim) do not match and become NA.
-    bim_info <- data.table::fread(bimFile, header = FALSE, select = c(2, 4, 5, 6),
-                                  col.names = c("ID", "POS", "ALT", "REF"))
+    # For PGEN, REF/ALT are the .pvar columns, already in markerInfo.
+    bim_info <- if (pgenPrefix != "") {
+        objGeno$markerInfo
+    } else {
+        data.table::fread(bimFile, header = FALSE, select = c(2, 4, 5, 6),
+                          col.names = c("ID", "POS", "ALT", "REF"))
+    }
     bidx <- match(variant, bim_info$ID)
     pos_vec <- bim_info$POS[bidx]
     ref_vec <- bim_info$REF[bidx]   # Allele1 (REF / bim A2)

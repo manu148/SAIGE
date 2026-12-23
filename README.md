@@ -50,4 +50,9 @@ SAIGE-GENE (now known as SAIGE-GENE+) are new method extension in the R package 
 The package takes genotype file input in the following formats
 - PLINK (bed, bim, fam), PGEN, BGEN, VCF, BCF, SAV
 
+RareEffect (`extdata/run_RareEffect.R`, `extdata/calculate_RareEffect_PRS.R`) takes PLINK (`--bedFile`, `--bimFile`, `--famFile`) or PGEN (`--pgenPrefix`, the path without `.pgen`/`.pvar`/`.psam`). With PGEN:
+- variants in the group file are matched to the `.pvar` ID column, then to `CHROM:POS:REF:ALT`
+- dosages are used if the file has them, so results can differ from hard calls in BED
+- multiallelic variants must be split, and `.pvar.zst` decompressed, first
+
 

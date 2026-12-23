@@ -247,11 +247,21 @@ void PgenClass::readPsamFile()
 
     std::string line;
     size_t idx = 0;
+    int col_iid = -1;
     while(getline(fam, line)) {
-        if(line[0] == '#') continue;
         std::vector<std::string> line_elements;
         boost::split(line_elements, line, boost::is_any_of("\t "));
-        sampleInPgen[line_elements[0]] = idx;  // IID
+        boost::replace_all(line_elements.back(), "\r", "");
+        if(line[0] == '#') {
+            // the header starts with "#FID IID" or "#IID"
+            for(size_t i = 0; i < line_elements.size(); i++) {
+                if(line_elements[i] == "IID" || line_elements[i] == "#IID") col_iid = i;
+            }
+            continue;
+        }
+        // no header: same columns as a .fam file (FID, IID, ...)
+        if(col_iid == -1) col_iid = line_elements.size() > 1 ? 1 : 0;
+        sampleInPgen[line_elements.at(col_iid)] = idx;
         idx++;
     }
 }

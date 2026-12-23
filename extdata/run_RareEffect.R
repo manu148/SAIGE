@@ -21,6 +21,8 @@ option_list <- list(
         help="Path to bim file containing rare variants"),
     make_option(c("--famFile"), type="character", default="",
         help="Path to fam file containing rare variants"),
+    make_option(c("--pgenPrefix"), type="character", default="",
+        help="Path to PLINK2 pgen/pvar/psam files containing rare variants, without extension. Use instead of --bedFile, --bimFile and --famFile"),
     make_option(c("--macThreshold"), type="integer", default=10,
         help="MAC threshold for ultra-rare variant collapsing (default: 10)"),
     make_option(c("--collapseLoF"), type="logical", default=FALSE,
@@ -54,5 +56,6 @@ run_RareEffect(
     collapsemis = args$collapsemis,
     collapsesyn = args$collapsesyn,
     apply_AR = args$apply_AR,
-    outputPrefix = args$outputPrefix
+    outputPrefix = args$outputPrefix,
+    pgenPrefix = args$pgenPrefix
 )

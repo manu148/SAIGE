@@ -16,6 +16,8 @@ option_list <- list(
         help="Path to bim file containing rare variants"),
     make_option(c("--famFile"), type="character", default="",
         help="Path to fam file containing rare variants"),
+    make_option(c("--pgenPrefix"), type="character", default="",
+        help="Path to PLINK2 pgen/pvar/psam files containing rare variants, without extension. Use instead of --bedFile, --bimFile and --famFile"),
     make_option(c("--groupFile"), type="character", default="",
         help="Path to group file (containing functional annotation of variants)"),
     make_option(c("--geneName"), type="character", default="",
@@ -32,16 +34,19 @@ args <- parse_args(parser, positional_arguments = FALSE)
 print(args)
 
 ## Validate required inputs
-required_args <- c("effectFile", "bedFile", "bimFile", "famFile", "groupFile", "geneName", "outputPrefix")
+required_args <- c("effectFile", "groupFile", "geneName", "outputPrefix")
 for (arg_name in required_args) {
     if (args[[arg_name]] == "") {
         stop(paste0("--", arg_name, " is required but not provided."))
     }
 }
+check_RareEffect_geno_args(args$bedFile, args$bimFile, args$famFile, args$pgenPrefix)
 if (!file.exists(args$effectFile)) stop(paste0("Effect file not found: ", args$effectFile))
-if (!file.exists(args$bedFile)) stop(paste0("Bed file not found: ", args$bedFile))
-if (!file.exists(args$bimFile)) stop(paste0("Bim file not found: ", args$bimFile))
-if (!file.exists(args$famFile)) stop(paste0("Fam file not found: ", args$famFile))
+if (args$pgenPrefix == "") {
+    if (!file.exists(args$bedFile)) stop(paste0("Bed file not found: ", args$bedFile))
+    if (!file.exists(args$bimFile)) stop(paste0("Bim file not found: ", args$bimFile))
+    if (!file.exists(args$famFile)) stop(paste0("Fam file not found: ", args$famFile))
+}
 if (!file.exists(args$groupFile)) stop(paste0("Group file not found: ", args$groupFile))
 if (args$commonVariantsToExclude != "" && !file.exists(args$commonVariantsToExclude)) {
     stop(paste0("Common-variant exclusion file not found: ", args$commonVariantsToExclude))
@@ -51,36 +56,40 @@ if (args$commonVariantsToExclude != "" && !file.exists(args$commonVariantsToExcl
 bedFile <- args$bedFile
 bimFile <- args$bimFile
 famFile <- args$famFile
+pgenPrefix <- args$pgenPrefix
 effectFile <- args$effectFile
 groupFile <- args$groupFile
 geneName <- args$geneName
 
-## Set PLINK object
-bim <- fread(bimFile)
-fam <- fread(famFile)
-sampleID <- as.character(fam$V2)
+## Set genotype object
+var_by_func_anno <- read_groupfile(groupFile, geneName)
+if (pgenPrefix != "") {
+    sampleID <- read_psam_ids(paste0(pgenPrefix, ".psam"))
+    objGeno <- set_pgen_input(pgenPrefix, unlist(var_by_func_anno), sampleID)
+} else {
+    fam <- fread(famFile)
+    sampleID <- as.character(fam$V2)
+    objGeno <- SAIGE::setGenoInput(bgenFile = "",
+            bgenFileIndex = "",
+            vcfFile = "",
+            vcfFileIndex = "",
+            vcfField = "",
+            savFile = "",
+            savFileIndex = "",
+            sampleFile = "",
+            bedFile=bedFile,
+            bimFile=bimFile,
+            famFile=famFile,
+            idstoIncludeFile = "",
+            rangestoIncludeFile = "",
+            chrom = "",
+            AlleleOrder = "alt-first",
+            sampleInModel = sampleID
+        )
+}
 modglmm <- list()
 modglmm$sampleID <- sampleID
 n_samples <- length(sampleID)
-var_by_func_anno <- read_groupfile(groupFile, geneName)
-
-objGeno <- SAIGE::setGenoInput(bgenFile = "",
-        bgenFileIndex = "",
-        vcfFile = "",
-        vcfFileIndex = "",
-        vcfField = "",
-        savFile = "",
-        savFileIndex = "",
-        sampleFile = "",
-        bedFile=bedFile,
-        bimFile=bimFile,
-        famFile=famFile,
-        idstoIncludeFile = "",
-        rangestoIncludeFile = "",
-        chrom = "",
-        AlleleOrder = "alt-first",
-        sampleInModel = sampleID
-    )
 
 ## Read effect file
 effect <- fread(effectFile)
@@ -106,7 +115,7 @@ if (length(var_by_func_anno[[3]]) == 0) {
     print("synonymous variant does not exist.")
 }
 
-# Remove variants not in plink file
+# Remove variants not in the genotype file
 for (i in 1:3) {
     var_by_func_anno[[i]] <- var_by_func_anno[[i]][which(var_by_func_anno[[i]] %in% objGeno$markerInfo$ID)]
 }
