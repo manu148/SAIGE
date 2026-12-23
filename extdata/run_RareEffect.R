@@ -1,3 +1,5 @@
+#!/usr/bin/env -S pixi run --manifest-path /app/pixi.toml Rscript
+
 # Read source and libraries
 library(SAIGE)
 library(data.table)

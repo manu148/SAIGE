@@ -1,0 +1,6 @@
+.git
+.pixi
+plink-ng
+src/*.o
+src/*.so
+**/.DS_Store
