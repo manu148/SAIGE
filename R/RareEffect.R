@@ -1,5 +1,24 @@
-# Read Group file and split variants by functional annotations
-read_groupfile <- function(groupfile_name, gene_name) {
+# Annotation groups from a comma-separated string (or a character vector)
+parse_groups <- function(groups) {
+    groups <- unique(trimws(unlist(strsplit(as.character(groups), ","))))
+    groups <- groups[groups != ""]
+    if (length(groups) == 0) stop("No annotation group is given in groups.")
+    dup <- duplicated(group_short(groups))
+    if (any(dup)) stop("Annotation groups have the same output label: ", paste(group_short(groups)[dup], collapse = ", "))
+    groups
+}
+
+# Group name used in the output labels (<name>_UR, PRS_<name>). missense and synonymous are
+# shortened, as in the original three-group output, so existing effect files stay valid.
+group_short <- function(groups) {
+    groups[groups == "missense"] <- "mis"
+    groups[groups == "synonymous"] <- "syn"
+    groups
+}
+
+# Read Group file and split variants by functional annotations.
+# Returns a list with one vector of variant IDs per annotation in `groups`, in that order.
+read_groupfile <- function(groupfile_name, gene_name, groups = c("lof", "missense", "synonymous")) {
     lines <- readLines(groupfile_name)
 
     # Pre-filter to only the gene's lines via fixed-string startsWith
@@ -21,10 +40,7 @@ read_groupfile <- function(groupfile_name, gene_name) {
         if (!is.null(var) && !is.null(anno)) break
     }
 
-    lof_var <- var[which(anno == "lof")]
-    mis_var <- var[which(anno == "missense")]
-    syn_var <- var[which(anno == "synonymous")]
-    list(lof_var, mis_var, syn_var)
+    lapply(setNames(groups, groups), function(g) var[which(anno == g)])
 }
 
 # Number of leading "##" meta lines, and the first line after them, of a .pvar/.psam file
@@ -365,37 +381,29 @@ mom_estimator_marginal <- function(G, y, Sigma = NULL, GtG = NULL) {
     return(solve(A, b))
 }
 
-mom_estimator_joint <- function(G1, G2, G3, y,
-                                 Sigma1 = NULL, Sigma2 = NULL, Sigma3 = NULL) {
-    n <- length(y)
-    G1 <- as(G1, "dgCMatrix"); G1[is.na(G1)] <- 0
-    G2 <- as(G2, "dgCMatrix"); G2[is.na(G2)] <- 0
-    G3 <- as(G3, "dgCMatrix"); G3[is.na(G3)] <- 0
+# G_list: genotype matrices, one per annotation group. Returns the group variance components
+# followed by the residual one.
+mom_estimator_joint <- function(G_list, y) {
+    K <- length(G_list)
+    W <- lapply(G_list, function(G) {
+        G <- as(G, "dgCMatrix")
+        G[is.na(G)] <- 0
+        G
+    })
 
-    # W_k with W_k W_k' = G_k Sigma_k G_k'  =>  W_k = G_k %*% t(chol(Sigma_k)) (R chol gives R'R = Sigma)
-    W1 <- if (is.null(Sigma1)) G1 else G1 %*% t(chol(Sigma1))
-    W2 <- if (is.null(Sigma2)) G2 else G2 %*% t(chol(Sigma2))
-    W3 <- if (is.null(Sigma3)) G3 else G3 %*% t(chol(Sigma3))
+    # Moment equations: A[k, l] = tr(G_k G_k' G_l G_l'), A[k, K + 1] = tr(G_k G_k')
+    A <- matrix(0, K + 1, K + 1)
+    for (k in seq_len(K)) {
+        A[k, k] <- sum(crossprod(W[[k]])^2)
+        for (l in seq_len(k - 1)) {
+            A[k, l] <- A[l, k] <- sum(crossprod(W[[l]], W[[k]])^2)
+        }
+        A[k, K + 1] <- A[K + 1, k] <- sum(W[[k]]^2)
+    }
+    A[K + 1, K + 1] <- length(y)
 
-    t11 <- sum(crossprod(W1)^2)
-    t22 <- sum(crossprod(W2)^2)
-    t33 <- sum(crossprod(W3)^2)
-    t12 <- sum(crossprod(W1, W2)^2)
-    t13 <- sum(crossprod(W1, W3)^2)
-    t23 <- sum(crossprod(W2, W3)^2)
-    t14 <- sum(W1^2)
-    t24 <- sum(W2^2)
-    t34 <- sum(W3^2)
-
-    A <- matrix(c(t11,t12,t13,t14, t12,t22,t23,t24,
-                  t13,t23,t33,t34, t14,t24,t34,n), ncol = 4)
-
-    c1 <- as.numeric(sum(crossprod(W1, y)^2))
-    c2 <- as.numeric(sum(crossprod(W2, y)^2))
-    c3 <- as.numeric(sum(crossprod(W3, y)^2))
-    b <- matrix(c(c1, c2, c3, sum(y^2)), ncol = 1)
-
-    return(solve(A, b))
+    b <- c(vapply(W, function(Wk) as.numeric(sum(crossprod(Wk, y)^2)), numeric(1)), sum(y^2))
+    return(solve(A, matrix(b, ncol = 1)))
 }
 
 # calculate_single_blup <- function(G, delta, Sigma, y) {
@@ -405,20 +413,17 @@ mom_estimator_joint <- function(G1, G2, G3, y,
 #     return (beta)
 # }
 
-calculate_joint_blup <- function(G1, G2, G3, tau1, tau2, tau3, psi, y) {
-    G1 <- as(G1, "dgCMatrix")
-    G2 <- as(G2, "dgCMatrix")
-    G3 <- as(G3, "dgCMatrix")
-    G <- cbind(G1, G2, G3)
+# G_list: genotype matrices, one per annotation group; tau: their variance components
+calculate_joint_blup <- function(G_list, tau, psi, y) {
+    G <- do.call(cbind, lapply(unname(G_list), as, "dgCMatrix"))
     G[is.na(G)] <- 0
-    p1 <- ncol(G1); p2 <- ncol(G2); p3 <- ncol(G3)
 
     GtG <- crossprod(G)
     Gty <- crossprod(G, y)
 
-    # (G'G / psi + Sigma^{-1}) where Sigma = bdiag(tau1*I, tau2*I, tau3*I)
+    # (G'G / psi + Sigma^{-1}) where Sigma = bdiag(tau_1*I, ..., tau_K*I)
     C <- GtG / psi
-    inv_tau_diag <- c(rep(1/tau1, p1), rep(1/tau2, p2), rep(1/tau3, p3))
+    inv_tau_diag <- rep(1 / tau, vapply(G_list, ncol, numeric(1)))
     diag(C) <- diag(C) + inv_tau_diag
 
     C_inv <- solve(C)
@@ -512,8 +517,18 @@ compute_pev <- function(GtG, sigma_sq, tau_adj) {
     diag(solve(GtG_scaled))
 }
 
-run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFile = "", bimFile = "", famFile = "", macThreshold, collapseLoF, collapsemis, collapsesyn, apply_AR, outputPrefix, pgenPrefix = "") {
+# groups: annotation labels of the group file to analyze (comma-separated string or character vector).
+# collapseGroups: the groups to collapse into one super-variant each (same format, or a named logical
+#   vector). collapseLoF, collapsemis and collapsesyn = TRUE add lof, missense and synonymous to it.
+run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFile = "", bimFile = "", famFile = "", macThreshold, collapseLoF = FALSE, collapsemis = FALSE, collapsesyn = FALSE, apply_AR, outputPrefix, pgenPrefix = "", groups = "lof,missense,synonymous", collapseGroups = "") {
     check_RareEffect_geno_args(bedFile, bimFile, famFile, pgenPrefix)
+    groups <- parse_groups(groups)
+    if (is.logical(collapseGroups)) collapseGroups <- names(which(collapseGroups))
+    collapse <- trimws(unlist(strsplit(as.character(collapseGroups), ",")))
+    collapse <- c(collapse[collapse != ""], c("lof", "missense", "synonymous")[c(isTRUE(collapseLoF), isTRUE(collapsemis), isTRUE(collapsesyn))])
+    if (!all(collapse %in% groups)) {
+        stop("Groups to collapse are not in groups: ", paste(setdiff(collapse, groups), collapse = ", "))
+    }
 
     # Load SAIGE step 1 results
     load(rdaFile)
@@ -526,7 +541,7 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
     sigma_sq <- var(modglmm$residuals)
 
     # Set genotype object
-    var_by_func_anno <- read_groupfile(groupFile, geneName)
+    var_by_func_anno <- read_groupfile(groupFile, geneName, groups)
     if (pgenPrefix != "") {
         sampleID <- read_psam_ids(paste0(pgenPrefix, ".psam"))
         objGeno <- set_pgen_input(pgenPrefix, unlist(var_by_func_anno), sampleID)
@@ -556,82 +571,42 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
 
     message("Analysis started")
 
-    # LoF
-    if (length(var_by_func_anno[[1]]) == 0) {
-        message("LoF variant does not exist.")
-    }
-    # missense
-    if (length(var_by_func_anno[[2]]) == 0) {
-        message("missense variant does not exist.")
-    }
-    # synonymous
-    if (length(var_by_func_anno[[3]]) == 0) {
-        message("synonymous variant does not exist.")
+    for (g in groups) {
+        if (length(var_by_func_anno[[g]]) == 0) message(g, " variant does not exist.")
     }
 
     # Remove variants not in the genotype file
-    for (i in 1:3) {
-        var_by_func_anno[[i]] <- var_by_func_anno[[i]][which(var_by_func_anno[[i]] %in% objGeno$markerInfo$ID)]
-    }
-    # print(str(var_by_func_anno))
+    var_by_func_anno <- lapply(var_by_func_anno, function(x) x[x %in% objGeno$markerInfo$ID])
 
-    # Read genotype matrix
-    if (collapseLoF) {
-        lof_mat_collapsed_all <- collapse_matrix(objGeno, var_by_func_anno[[1]], sampleID, modglmm, macThreshold = 0)
-        lof_mat_collapsed <- lof_mat_collapsed_all[[1]]
-        lof_flipped <- lof_mat_collapsed_all[[2]]
-        lof_mat_collapsed <- Matrix::Matrix(rowSums(lof_mat_collapsed), ncol = 1, sparse = TRUE, dimnames = list(rownames(lof_mat_collapsed), "lof_UR"))
-    } else {
-        lof_mat_collapsed_all <- collapse_matrix(objGeno, var_by_func_anno[[1]], sampleID, modglmm, macThreshold)
-        lof_mat_collapsed <- lof_mat_collapsed_all[[1]]
-        lof_flipped <- lof_mat_collapsed_all[[2]]
+    # Read genotype matrix of each group
+    mat_list <- list()
+    flipped_list <- list()
+    for (g in groups) {
+        is_collapse <- g %in% collapse
+        ur_label <- paste0(group_short(g), "_UR")
+        res <- collapse_matrix(objGeno, var_by_func_anno[[g]], sampleID, modglmm, if (is_collapse) 0 else macThreshold)
+        mat <- res[[1]]
+        if (is_collapse && ncol(mat) > 0) {
+            mat <- Matrix::Matrix(rowSums(mat), ncol = 1, sparse = TRUE, dimnames = list(rownames(mat), ur_label))
+        }
+        # Rename the collapsed ultra-rare sentinel column ("UR") to the group-specific label.
+        # collapse_matrix only emits this column when the group actually has ultra-rare variants, so
+        # groups without any ultra-rare variant produce NO *_UR row (avoids an ambiguous 0-effect row).
+        colnames(mat)[colnames(mat) == "UR"] <- ur_label
+        mat_list[[g]] <- mat
+        flipped_list[[g]] <- res[[2]]
     }
-    if (collapsemis) {
-        mis_mat_collapsed_all <- collapse_matrix(objGeno, var_by_func_anno[[2]], sampleID, modglmm, macThreshold = 0)
-        mis_mat_collapsed <- mis_mat_collapsed_all[[1]]
-        mis_flipped <- mis_mat_collapsed_all[[2]]
-        mis_mat_collapsed <- Matrix::Matrix(rowSums(mis_mat_collapsed), ncol = 1, sparse = TRUE, dimnames = list(rownames(mis_mat_collapsed), "mis_UR"))
-    } else {
-        mis_mat_collapsed_all <- collapse_matrix(objGeno, var_by_func_anno[[2]], sampleID, modglmm, macThreshold)
-        mis_mat_collapsed <- mis_mat_collapsed_all[[1]]
-        mis_flipped <- mis_mat_collapsed_all[[2]]
-    }
-
-    if (collapsesyn) {
-        syn_mat_collapsed_all <- collapse_matrix(objGeno, var_by_func_anno[[3]], sampleID, modglmm, macThreshold = 0)
-        syn_mat_collapsed <- syn_mat_collapsed_all[[1]]
-        syn_flipped <- syn_mat_collapsed_all[[2]]
-        syn_mat_collapsed <- Matrix::Matrix(rowSums(syn_mat_collapsed), ncol = 1, sparse = TRUE, dimnames = list(rownames(syn_mat_collapsed), "syn_UR"))
-    } else {
-        syn_mat_collapsed_all <- collapse_matrix(objGeno, var_by_func_anno[[3]], sampleID, modglmm, macThreshold)
-        syn_mat_collapsed <- syn_mat_collapsed_all[[1]]
-        syn_flipped <- syn_mat_collapsed_all[[2]]
-    }
-
-    # Rename the collapsed ultra-rare sentinel column ("UR") to the group-specific label.
-    # collapse_matrix only emits this column when the group actually has ultra-rare variants, so
-    # groups without any ultra-rare variant produce NO *_UR row (avoids an ambiguous 0-effect row).
-    # (The collapse* = TRUE branches already named their single whole-group burden column directly.)
-    ur_idx <- which(colnames(lof_mat_collapsed) == "UR")
-    if (length(ur_idx) > 0) colnames(lof_mat_collapsed)[ur_idx] <- "lof_UR"
-    ur_idx <- which(colnames(mis_mat_collapsed) == "UR")
-    if (length(ur_idx) > 0) colnames(mis_mat_collapsed)[ur_idx] <- "mis_UR"
-    ur_idx <- which(colnames(syn_mat_collapsed) == "UR")
-    if (length(ur_idx) > 0) colnames(syn_mat_collapsed)[ur_idx] <- "syn_UR"
 
     # Make genotype matrix
-    nonempty_mat <- list()
-    if (ncol(lof_mat_collapsed) > 0) nonempty_mat <- c(nonempty_mat, list(lof_mat_collapsed))
-    if (ncol(mis_mat_collapsed) > 0) nonempty_mat <- c(nonempty_mat, list(mis_mat_collapsed))
-    if (ncol(syn_mat_collapsed) > 0) nonempty_mat <- c(nonempty_mat, list(syn_mat_collapsed))
-
-    G <- do.call(cbind, nonempty_mat)
-    lof_ncol <- ncol(lof_mat_collapsed)
-    mis_ncol <- ncol(mis_mat_collapsed)
-    syn_ncol <- ncol(syn_mat_collapsed)
-
-    # print("Dimension of G")
-    # print(dim(G))
+    n_col <- vapply(mat_list, ncol, numeric(1))
+    if (all(n_col == 0)) {
+        stop("No variant to analyze for ", geneName, " in groups ", paste(groups, collapse = ", "),
+             ". Check geneName, the annotation labels and the variant IDs in the group file.")
+    }
+    nonempty <- groups[n_col > 0]
+    G <- do.call(cbind, unname(mat_list[nonempty]))
+    # Columns of G that belong to each non-empty group
+    cols <- split(seq_len(ncol(G)), factor(rep(groups, n_col), levels = nonempty))
 
     # Obtain residual vector and genotype matrix with the same sample order
     # Use index-based alignment instead of cbind (which coerces numeric to character)
@@ -645,77 +620,25 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
     }
     n_samples <- nrow(G_reordered)
 
-    # Define matrices by functional annotation
-    if (lof_ncol == 0) {
-        lof_mat <- NULL
-    } else {
-        if (traitType == "binary") {
-            lof_mat <- vG_reordered[,c(1:lof_ncol), drop = F]
-        } else {
-            lof_mat <- G_reordered[,c(1:lof_ncol), drop = F]
-        }
-    }
+    # Run FaST-LMM + MoM for each non-empty group
+    design <- if (traitType == "binary") vG_reordered else G_reordered
+    group_mat <- lapply(cols, function(j) design[, j, drop = FALSE])
+    est <- lapply(group_mat, estimate_group, y_vec = y_vec, sigma_sq = sigma_sq)
 
-    if (mis_ncol == 0) {
-        mis_mat <- NULL
-    } else {
-        if (traitType == "binary") {
-            mis_mat <- vG_reordered[,c((lof_ncol + 1):(lof_ncol + mis_ncol)), drop = F]
-        } else {
-            mis_mat <- G_reordered[,c((lof_ncol + 1):(lof_ncol + mis_ncol)), drop = F]
-        }
-    }
+    # Variance component tau of each group (0 for empty groups)
+    tau_adj <- setNames(rep(0, length(groups)), groups)
+    tau_adj[nonempty] <- vapply(est, function(e) e$tau, numeric(1))
 
-    if (syn_ncol == 0) {
-        syn_mat <- NULL
-    } else {
-        if (traitType == "binary") {
-            syn_mat <- vG_reordered[,c((lof_ncol + mis_ncol + 1):(lof_ncol + mis_ncol + syn_ncol)), drop = F]
-        } else {
-            syn_mat <- G_reordered[,c((lof_ncol + mis_ncol + 1):(lof_ncol + mis_ncol + syn_ncol)), drop = F]
+    # Adjust tau by the joint MoM estimator, only if all groups are non-empty
+    if (length(nonempty) == length(groups)) {
+        tau_mom_joint <- mom_estimator_joint(group_mat, y_vec)
+        for (k in seq_along(groups)) {
+            # Only apply ratio correction when both marginal and joint MoM estimates are positive
+            tau_mom <- est[[k]]$tau_mom[1]
+            if (tau_mom > 0 && tau_mom_joint[k] > 0) {
+                tau_adj[k] <- tau_adj[k] * tau_mom_joint[k] / tau_mom
+            }
         }
-    }
-
-    # Run FaST-LMM + MoM for each functional annotation group
-    est_lof <- if (lof_ncol > 0) estimate_group(lof_mat, y_vec, sigma_sq) else NULL
-    est_mis <- if (mis_ncol > 0) estimate_group(mis_mat, y_vec, sigma_sq) else NULL
-    est_syn <- if (syn_ncol > 0) estimate_group(syn_mat, y_vec, sigma_sq) else NULL
-
-    tau_lof <- if (!is.null(est_lof)) est_lof$tau else 0
-    tau_mis <- if (!is.null(est_mis)) est_mis$tau else 0
-    tau_syn <- if (!is.null(est_syn)) est_syn$tau else 0
-
-    # Estimate variance component tau jointly (MoM estimator), only if all groups are non-empty
-    if ((lof_ncol > 0) & (mis_ncol > 0) & (syn_ncol > 0)) {
-        tau_mom_joint <- mom_estimator_joint(
-            G1 = lof_mat,
-            G2 = mis_mat,
-            G3 = syn_mat,
-            y = y_vec
-        )
-
-        # Adjust variance component tau
-        # Only apply ratio correction when both marginal and joint MoM estimates are positive
-        if (est_lof$tau_mom[1] > 0 && tau_mom_joint[1] > 0) {
-            tau_lof_adj <- tau_lof * tau_mom_joint[1] / est_lof$tau_mom[1]
-        } else {
-            tau_lof_adj <- tau_lof
-        }
-        if (est_mis$tau_mom[1] > 0 && tau_mom_joint[2] > 0) {
-            tau_mis_adj <- tau_mis * tau_mom_joint[2] / est_mis$tau_mom[1]
-        } else {
-            tau_mis_adj <- tau_mis
-        }
-        if (est_syn$tau_mom[1] > 0 && tau_mom_joint[3] > 0) {
-            tau_syn_adj <- tau_syn * tau_mom_joint[3] / est_syn$tau_mom[1]
-        } else {
-            tau_syn_adj <- tau_syn
-        }
-    } else {
-        # Use marginal variance component tau if any group is empty
-        tau_lof_adj <- tau_lof
-        tau_mis_adj <- tau_mis
-        tau_syn_adj <- tau_syn
     }
 
     # Estimate gene-level heritability.
@@ -726,50 +649,30 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
     # which would mix scales with the tilde-y-scale denominator psi*sum(1/v). So recompute the
     # unweighted trace from G_reordered. (For quantitative this equals est$tr_GtG, i.e. no change.)
     h2_denom <- if (traitType == "binary") sum(1/v_ordered) else n_samples
-    tr_lof_h2 <- if (lof_ncol > 0) sum(G_reordered[, 1:lof_ncol, drop = FALSE]^2) else 0
-    tr_mis_h2 <- if (mis_ncol > 0) sum(G_reordered[, (lof_ncol + 1):(lof_ncol + mis_ncol), drop = FALSE]^2) else 0
-    tr_syn_h2 <- if (syn_ncol > 0) sum(G_reordered[, (lof_ncol + mis_ncol + 1):(lof_ncol + mis_ncol + syn_ncol), drop = FALSE]^2) else 0
-    h2_lof_adj <- if (!is.null(est_lof)) compute_h2(tau_lof_adj, tr_lof_h2, sigma_sq, h2_denom) else 0
-    h2_mis_adj <- if (!is.null(est_mis)) compute_h2(tau_mis_adj, tr_mis_h2, sigma_sq, h2_denom) else 0
-    h2_syn_adj <- if (!is.null(est_syn)) compute_h2(tau_syn_adj, tr_syn_h2, sigma_sq, h2_denom) else 0
+    h2_adj <- setNames(rep(0, length(groups)), groups)
+    for (g in nonempty) {
+        h2_adj[g] <- compute_h2(tau_adj[[g]], sum(G_reordered[, cols[[g]], drop = FALSE]^2), sigma_sq, h2_denom)
+    }
 
     # Obtain effect size jointly if all groups are non-empty
-    used_joint <- (tau_lof_adj > 0) & (tau_mis_adj > 0) & (tau_syn_adj > 0)
+    used_joint <- all(tau_adj > 0)
     joint_pev <- NULL
     if (used_joint) {
-        blup <- calculate_joint_blup(
-            G1 = lof_mat, G2 = mis_mat, G3 = syn_mat,
-            tau1 = tau_lof_adj, tau2 = tau_mis_adj, tau3 = tau_syn_adj,
-            psi = as.numeric(sigma_sq), y = y_vec
-        )
+        blup <- calculate_joint_blup(group_mat, tau_adj, psi = as.numeric(sigma_sq), y = y_vec)
         post_beta <- blup$beta
         joint_pev <- blup$pev
     } else {
         # If not, calculate beta marginally
-        post_beta <- as.vector(rbind(
-            if (!is.null(est_lof)) est_lof$post_beta else NULL,
-            if (!is.null(est_mis)) est_mis$post_beta else NULL,
-            if (!is.null(est_syn)) est_syn$post_beta else NULL
-        ))
+        post_beta <- unlist(lapply(est, function(e) as.vector(e$post_beta)))
     }
 
     post_beta <- as.vector(post_beta)
 
     if (isTRUE(apply_AR)) {
-        tau1 = tau_lof_adj
-        tau2 = tau_mis_adj
-        tau3 = tau_syn_adj
-        # Use *_ncol (0 for empty groups) instead of ncol(*_mat); an empty group's mat is NULL,
-        # and ncol(NULL) is NULL, which would break rep()/c() below.
-        Sigma1 = rep(1, lof_ncol)
-        Sigma2 = rep(1, mis_ncol)
-        Sigma3 = rep(1, syn_ncol)
-        psi = as.numeric(sigma_sq)
-        lambda <- psi / c(tau1 * Sigma1, tau2 * Sigma2, tau3 * Sigma3)
+        lambda <- as.numeric(sigma_sq) / rep(tau_adj, n_col)
         # Use the same working design as the variance-component / BLUP step:
         # standardized sqrt(v) * G for binary, raw G for quantitative.
-        design_AR <- if (traitType == "binary") vG_reordered else G_reordered
-        result_AR <- adaptive_ridge(design_AR, y_vec, lambda, q = 0, delta = 1e-5, gamma = 2, max_iter = 5, tol = 0.01, sigma_sq = sigma_sq)
+        result_AR <- adaptive_ridge(design, y_vec, lambda, q = 0, delta = 1e-5, gamma = 2, max_iter = 5, tol = 0.01, sigma_sq = sigma_sq)
         post_beta <- as.vector(result_AR$beta)
         se_beta <- as.vector(result_AR$se_beta)
         PEV <- se_beta^2
@@ -779,10 +682,7 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
         PEV <- abs(joint_pev)
     } else {
         # Marginal (per-group, block-diagonal) prediction error variance (PEV)
-        PEV_lof <- if (!is.null(est_lof)) compute_pev(est_lof$GtG, sigma_sq, tau_lof_adj) else NULL
-        PEV_mis <- if (!is.null(est_mis)) compute_pev(est_mis$GtG, sigma_sq, tau_mis_adj) else NULL
-        PEV_syn <- if (!is.null(est_syn)) compute_pev(est_syn$GtG, sigma_sq, tau_syn_adj) else NULL
-        PEV <- abs(c(PEV_lof, PEV_mis, PEV_syn))
+        PEV <- abs(unlist(lapply(nonempty, function(g) compute_pev(est[[g]]$GtG, sigma_sq, tau_adj[[g]]))))
     }
 
     # Apply Firth bias correction for binary phenotype
@@ -792,40 +692,12 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
         y_binary_vec <- modglmm$y[firth_model_idx]
         offset1 <- modglmm$linear.predictors[firth_model_idx] - modglmm$coefficients[1]
 
-        out_single_wL2_lof_sparse <- numeric(0)
-        out_single_wL2_mis_sparse <- numeric(0)
-        out_single_wL2_syn_sparse <- numeric(0)
-
-        # LoF
-        if (lof_ncol > 0) {
-            G.lof.sp <- as(G_reordered[, 1:lof_ncol, drop = F], "sparseMatrix")
-            out_single_wL2_lof_sparse <- Run_Firth_MultiVar_Single(
-                G.lof.sp, modglmm$obj.noK, y_binary_vec, offset1,
-                lof_ncol, l2.var = 1/(2*tau_lof_adj),
+        beta_firth <- unlist(lapply(nonempty, function(g) {
+            Run_Firth_MultiVar_Single(
+                as(G_reordered[, cols[[g]], drop = FALSE], "sparseMatrix"), modglmm$obj.noK, y_binary_vec, offset1,
+                length(cols[[g]]), l2.var = 1/(2*tau_adj[[g]]),
                 Is.Fast = FALSE, Is.Sparse = TRUE)[, 2]
-        }
-
-        # mis
-        if (mis_ncol > 0) {
-            mis_cols <- (lof_ncol + 1):(lof_ncol + mis_ncol)
-            G.mis.sp <- as(G_reordered[, mis_cols, drop = F], "sparseMatrix")
-            out_single_wL2_mis_sparse <- Run_Firth_MultiVar_Single(
-                G.mis.sp, modglmm$obj.noK, y_binary_vec, offset1,
-                mis_ncol, l2.var = 1/(2*tau_mis_adj),
-                Is.Fast = FALSE, Is.Sparse = TRUE)[, 2]
-        }
-
-        # syn
-        if (syn_ncol > 0) {
-            syn_cols <- (lof_ncol + mis_ncol + 1):(lof_ncol + mis_ncol + syn_ncol)
-            G.syn.sp <- as(G_reordered[, syn_cols, drop = F], "sparseMatrix")
-            out_single_wL2_syn_sparse <- Run_Firth_MultiVar_Single(
-                G.syn.sp, modglmm$obj.noK, y_binary_vec, offset1,
-                syn_ncol, l2.var = 1/(2*tau_syn_adj),
-                Is.Fast = FALSE, Is.Sparse = TRUE)[, 2]
-        }
-
-        beta_firth <- c(out_single_wL2_lof_sparse, out_single_wL2_mis_sparse, out_single_wL2_syn_sparse)
+        }))
         effect <- ifelse(abs(post_beta) < log(2), post_beta, beta_firth)
     } else {
         effect <- post_beta
@@ -836,7 +708,7 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
     variant <- colnames(G)
 
     # Build annotation and is_UR vectors
-    anno_vec <- c(rep("lof", lof_ncol), rep("missense", mis_ncol), rep("synonymous", syn_ncol))
+    anno_vec <- rep(groups, n_col)
     is_UR <- grepl("_UR$", variant)
 
     # Look up POS and alleles from the PLINK bim (authoritative), rather than parsing them out
@@ -857,7 +729,7 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
     alt_vec <- bim_info$ALT[bidx]   # Allele2 (ALT / bim A1, effect allele)
 
     # is_flipped per variant (internally recoded to the minor allele; track which were flipped)
-    flipped_var_all <- rbind(lof_flipped, mis_flipped, syn_flipped)
+    flipped_var_all <- data.table::rbindlist(flipped_list)
     is_flipped_vec <- variant %in% flipped_var_all[is_flipped == TRUE, ]$var_list
 
     # Allele count/frequency on the ALT allele (= Allele2 = effect allele).
@@ -874,15 +746,16 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
 
     # Determine sign of gene-level effect from the reported (Firth-corrected) effect sizes,
     # weighted by allele count (proportional to MAF): sgn(sum_j beta_j * MAF_j).
-    if (lof_ncol == 1) {
-        sgn <- sign(effect[1])
-    } else if (lof_ncol == 0) {
-        message("LoF variant does not exist, so the sign of the effect size is calculated by the sign of other groups.")
-        MAC_sign <- colSums(G_reordered)
-        sgn <- sign(sum(MAC_sign * effect))
+    # Uses the variants of the first group (lof by default), or all variants if it is empty.
+    first <- cols[[groups[1]]]
+    if (is.null(first)) {
+        message(groups[1], " variant does not exist, so the sign of the effect size is calculated by the sign of other groups.")
+        first <- seq_along(effect)
+    }
+    sgn <- if (length(first) == 1) {
+        sign(effect[first])
     } else {
-        MAC_sign <- colSums(G_reordered[,c(1:(lof_ncol)), drop = F])
-        sgn <- sign(sum(MAC_sign * effect[c(1:(lof_ncol))]))
+        sign(sum(colSums(G_reordered[, first, drop = FALSE]) * effect[first]))
     }
 
     # Build effect output data.frame (SAIGE-style single-variant columns)
@@ -909,15 +782,15 @@ run_RareEffect <- function(rdaFile, chrom, geneName, groupFile, traitType, bedFi
     )
 
     # Build h2 output data.frame (vertical format); group labels match effect_out$annotation
-    h2_all <- sum(h2_lof_adj, h2_mis_adj, h2_syn_adj) * sgn
+    h2_all <- sum(h2_adj) * sgn
     h2_out <- data.frame(
         gene = geneName,
         CHR = chrom,
-        group = c("lof", "missense", "synonymous", "all"),
-        h2 = c(h2_lof_adj, h2_mis_adj, h2_syn_adj, abs(h2_all)),
-        h2_signed = c(h2_lof_adj * sgn, h2_mis_adj * sgn, h2_syn_adj * sgn, h2_all),
-        tau_adj = c(tau_lof_adj, tau_mis_adj, tau_syn_adj, NA),
-        n_variants = c(lof_ncol, mis_ncol, syn_ncol, lof_ncol + mis_ncol + syn_ncol),
+        group = c(groups, "all"),
+        h2 = c(h2_adj, abs(h2_all)),
+        h2_signed = c(h2_adj * sgn, h2_all),
+        tau_adj = c(tau_adj, NA),
+        n_variants = c(n_col, sum(n_col)),
         stringsAsFactors = FALSE
     )
 

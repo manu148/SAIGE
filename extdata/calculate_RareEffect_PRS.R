@@ -22,6 +22,8 @@ option_list <- list(
         help="Path to group file (containing functional annotation of variants)"),
     make_option(c("--geneName"), type="character", default="",
         help="Gene name to analyze"),
+    make_option(c("--groups"), type="character", default="lof,missense,synonymous",
+        help="Comma-separated annotation labels of the group file to analyze (default: lof,missense,synonymous). Use the same groups as in run_RareEffect.R"),
     make_option(c("--commonVariantsToExclude"), type="character", default="",
         help="Path to file containing list of common variant IDs to exclude from PRS calculation (one variant ID per line)"),
     make_option(c("--outputPrefix"), type="character", default="",
@@ -60,9 +62,10 @@ pgenPrefix <- args$pgenPrefix
 effectFile <- args$effectFile
 groupFile <- args$groupFile
 geneName <- args$geneName
+groups <- parse_groups(args$groups)
 
 ## Set genotype object
-var_by_func_anno <- read_groupfile(groupFile, geneName)
+var_by_func_anno <- read_groupfile(groupFile, geneName, groups)
 if (pgenPrefix != "") {
     sampleID <- read_psam_ids(paste0(pgenPrefix, ".psam"))
     objGeno <- set_pgen_input(pgenPrefix, unlist(var_by_func_anno), sampleID)
@@ -102,37 +105,18 @@ if (!all(c("MarkerID", "BETA") %in% colnames(effect))) {
 # (see map_effects), so allele matching is correct even when a variant's minor allele differs
 # between the training and test cohorts. (Hence we do NOT pre-flip by any training flip here.)
 
-# LoF
-if (length(var_by_func_anno[[1]]) == 0) {
-    print("LoF variant does not exist.")
-}
-# missense
-if (length(var_by_func_anno[[2]]) == 0) {
-    print("missense variant does not exist.")
-}
-# synonymous
-if (length(var_by_func_anno[[3]]) == 0) {
-    print("synonymous variant does not exist.")
+for (g in groups) {
+    if (length(var_by_func_anno[[g]]) == 0) print(paste0(g, " variant does not exist."))
 }
 
 # Remove variants not in the genotype file
-for (i in 1:3) {
-    var_by_func_anno[[i]] <- var_by_func_anno[[i]][which(var_by_func_anno[[i]] %in% objGeno$markerInfo$ID)]
-}
-print(str(var_by_func_anno))
+var_by_func_anno <- lapply(var_by_func_anno, function(x) x[x %in% objGeno$markerInfo$ID])
+str(var_by_func_anno)
 
-# Read genotype matrix
-lof_mat_collapsed_all <- collapse_matrix(objGeno, var_by_func_anno[[1]], sampleID, modglmm, macThreshold = 0)
-lof_mat_collapsed <- lof_mat_collapsed_all[[1]]
-lof_flipped <- lof_mat_collapsed_all[[2]]
-
-mis_mat_collapsed_all <- collapse_matrix(objGeno, var_by_func_anno[[2]], sampleID, modglmm, macThreshold = 0)
-mis_mat_collapsed <- mis_mat_collapsed_all[[1]]
-mis_flipped <- mis_mat_collapsed_all[[2]]
-
-syn_mat_collapsed_all <- collapse_matrix(objGeno, var_by_func_anno[[3]], sampleID, modglmm, macThreshold = 0)
-syn_mat_collapsed <- syn_mat_collapsed_all[[1]]
-syn_flipped <- syn_mat_collapsed_all[[2]]
+# Read genotype matrix of each group
+collapsed <- lapply(var_by_func_anno, function(x) collapse_matrix(objGeno, x, sampleID, modglmm, macThreshold = 0))
+mat_list <- lapply(collapsed, function(x) x[[1]])
+flipped_list <- lapply(collapsed, function(x) x[[2]])
 print("Genotype matrix is loaded.")
 
 # Remove common variants
@@ -141,11 +125,9 @@ if (args$commonVariantsToExclude == "") {
 } else {
     var_list <- fread(args$commonVariantsToExclude, header = FALSE)
     common_var <- var_list$V1
-    lof_mat_collapsed <- lof_mat_collapsed[, !colnames(lof_mat_collapsed) %in% common_var, drop = FALSE]
-    mis_mat_collapsed <- mis_mat_collapsed[, !colnames(mis_mat_collapsed) %in% common_var, drop = FALSE]
-    syn_mat_collapsed <- syn_mat_collapsed[, !colnames(syn_mat_collapsed) %in% common_var, drop = FALSE]
-    print(paste0("Common variants removed. Remaining columns - lof: ", ncol(lof_mat_collapsed),
-                 ", mis: ", ncol(mis_mat_collapsed), ", syn: ", ncol(syn_mat_collapsed)))
+    mat_list <- lapply(mat_list, function(m) m[, !colnames(m) %in% common_var, drop = FALSE])
+    print(paste0("Common variants removed. Remaining columns - ",
+                 paste0(group_short(groups), ": ", vapply(mat_list, ncol, numeric(1)), collapse = ", ")))
 }
 
 ## Helper: map effect sizes from the effect file to genotype matrix columns.
@@ -191,9 +173,9 @@ map_effects <- function(mat, effect_df, ur_label, flipped_df = NULL) {
 # Read effect size
 effect <- as.data.frame(effect)
 
-effect_lof <- map_effects(lof_mat_collapsed, effect, "lof_UR", lof_flipped)
-effect_mis <- map_effects(mis_mat_collapsed, effect, "mis_UR", mis_flipped)
-effect_syn <- map_effects(syn_mat_collapsed, effect, "syn_UR", syn_flipped)
+effect_list <- lapply(setNames(groups, groups), function(g) {
+    map_effects(mat_list[[g]], effect, paste0(group_short(g), "_UR"), flipped_list[[g]])
+})
 
 print("Effect size is loaded.")
 
@@ -203,26 +185,11 @@ calc_group_prs <- function(mat, eff) {
     mat %*% eff
 }
 
-lof_prs <- calc_group_prs(lof_mat_collapsed, effect_lof)
-mis_prs <- calc_group_prs(mis_mat_collapsed, effect_mis)
-syn_prs <- calc_group_prs(syn_mat_collapsed, effect_syn)
-total_prs <- lof_prs + mis_prs + syn_prs
+prs <- vapply(groups, function(g) as.numeric(calc_group_prs(mat_list[[g]], effect_list[[g]])[, 1]), numeric(n_samples))
+colnames(prs) <- paste0("PRS_", group_short(groups))
 
-## Determine sample IDs robustly: an empty group's PRS matrix (a zero column) carries no
-## rownames, so rownames(total_prs) can be NULL when LoF (the first addend) is empty.
-sample_ids <- rownames(lof_mat_collapsed)
-if (is.null(sample_ids)) sample_ids <- rownames(mis_mat_collapsed)
-if (is.null(sample_ids)) sample_ids <- rownames(syn_mat_collapsed)
-if (is.null(sample_ids)) sample_ids <- sampleID
-
-out <- data.frame(
-    IID = sample_ids,
-    PRS_lof = as.numeric(lof_prs[, 1]),
-    PRS_mis = as.numeric(mis_prs[, 1]),
-    PRS_syn = as.numeric(syn_prs[, 1]),
-    PRS = as.numeric(total_prs[, 1]),
-    stringsAsFactors = FALSE
-)
+## The rows of every group matrix are in sampleID order (all samples are kept)
+out <- data.frame(IID = sampleID, prs, PRS = rowSums(prs), check.names = FALSE, stringsAsFactors = FALSE)
 
 ## Save PRS
 write.table(out, paste0(args$outputPrefix, "_", geneName, "_score.txt"), quote=FALSE, row.names=FALSE, col.names=TRUE, sep="\t")

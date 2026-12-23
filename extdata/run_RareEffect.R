@@ -25,12 +25,16 @@ option_list <- list(
         help="Path to PLINK2 pgen/pvar/psam files containing rare variants, without extension. Use instead of --bedFile, --bimFile and --famFile"),
     make_option(c("--macThreshold"), type="integer", default=10,
         help="MAC threshold for ultra-rare variant collapsing (default: 10)"),
+    make_option(c("--groups"), type="character", default="lof,missense,synonymous",
+        help="Comma-separated annotation labels of the group file to analyze (default: lof,missense,synonymous). The sign of the gene-level effect is taken from the first one"),
+    make_option(c("--collapseGroups"), type="character", default="",
+        help="Comma-separated groups to collapse into one super-variant each, e.g. lof,missense (default: none)"),
     make_option(c("--collapseLoF"), type="logical", default=FALSE,
-        help="Collapse LoF variants into one super-variant (default: FALSE)"),
+        help="Same as adding lof to --collapseGroups (default: FALSE)"),
     make_option(c("--collapsemis"), type="logical", default=FALSE,
-        help="Collapse missense variants into one super-variant (default: FALSE)"),
+        help="Same as adding missense to --collapseGroups (default: FALSE)"),
     make_option(c("--collapsesyn"), type="logical", default=FALSE,
-        help="Collapse synonymous variants into one super-variant (default: FALSE)"),
+        help="Same as adding synonymous to --collapseGroups (default: FALSE)"),
     make_option(c("--apply_AR"), type="logical", default=FALSE,
         help="Apply adaptive ridge (approximated L0-regularization) when estimating effect size (defualt: FALSE)"),
     make_option(c("--outputPrefix"), type="character", default="",
@@ -57,5 +61,7 @@ run_RareEffect(
     collapsesyn = args$collapsesyn,
     apply_AR = args$apply_AR,
     outputPrefix = args$outputPrefix,
-    pgenPrefix = args$pgenPrefix
+    pgenPrefix = args$pgenPrefix,
+    groups = args$groups,
+    collapseGroups = args$collapseGroups
 )

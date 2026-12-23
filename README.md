@@ -55,4 +55,6 @@ RareEffect (`extdata/run_RareEffect.R`, `extdata/calculate_RareEffect_PRS.R`) ta
 - dosages are used if the file has them, so results can differ from hard calls in BED
 - multiallelic variants must be split, and `.pvar.zst` decompressed, first
 
+RareEffect analyzes the annotation groups in `--groups` (default `lof,missense,synonymous`; any labels of the group file can be given), and collapses those in `--collapseGroups` into one super-variant each. The first group sets the sign of the gene-level effect. Give the same `--groups` to `calculate_RareEffect_PRS.R`.
+
 
